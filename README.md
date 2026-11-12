@@ -232,6 +232,7 @@ default `analog`. The answer sets the node's whole posture:
 | LAN `AutoInterface` | disabled | enabled |
 | Built-in public hubs (Beleth, RMAP, …) | disabled | enabled |
 | lxmd `autopeer` | no | yes |
+| STUN server (coturn, UDP `3478`) | installed | not installed |
 
 An Analog-only node serves the app's own users and joins nothing: the only interface it runs is
 the TCP server the phones connect to. That is not tidiness — every enabled hub, and the LAN
@@ -253,6 +254,14 @@ is the single point of failure for offline delivery and for push. A second node 
 lxmd's `peers` as an **explicit** peer, never by discovery. `checkHealth.sh` reads `autopeer` and
 reports 0 peers as expected rather than as a warning.
 
+### STUN (WebRTC)
+
+The apps' WebRTC carrier asks `<this host>:3478` (UDP) for their public address, so an Analog-only node runs
+coturn with `stun-only`: it answers that question and refuses every TURN request, so it never relays traffic.
+**Open inbound UDP 3478** (`ufw allow 3478/udp`). The installer leaves alone a port another process already holds
+and a coturn config it didn't write; delete the marker line in `/etc/turnserver.conf` (Alpine:
+`/etc/coturn/turnserver.conf`) to manage the file by hand.
+
 ## Operating a node
 
 ### Health check
@@ -273,6 +282,10 @@ rnsd (Reticulum)
           [down] TCPInterface[Beleth RNS Hub/rns.beleth.net:4242]  (rate 10.00 Mbps)
           …
   PASS  identity files are not world-readable
+
+STUN (WebRTC)
+  PASS  coturn is running and enabled at boot
+  PASS  STUN answers on UDP 3478 (local check — the firewall must let UDP 3478 in too)
 
 lxmd (propagation node)
   PASS  Propagation Node running on <0123456789abcdef0123456789abcdef>, uptime is 14m and 38.89s
@@ -305,7 +318,7 @@ sudo -u reticulum lxmd --status --config /var/lib/reticulum/.lxmd --rnsconfig /v
 sudo -u analog-notifier python3 /opt/analog-notifier/analog_notifier.py --identity
 ```
 
-Walks every layer and prints one `PASS` / `WARN` / `FAIL` line per item: clock sync and disk; rnsd running, listening on its TCP port, interfaces up (`rnstatus`), identity files not world-readable; lxmd running with peers and store size (`lxmd --status`), recent `[Error]` lines; the notifier's user, its read-only ACL on the store (and that it *cannot* read rnsd's dir), each `[apns.<env>]` profile's completeness and key storage, the token DB, Python deps, and TLS reachability of both APNs hosts. Exit code is non-zero if anything `FAIL`ed, so it can be cron'd or used in monitoring.
+Walks every layer and prints one `PASS` / `WARN` / `FAIL` line per item: clock sync and disk; rnsd running, listening on its TCP port, interfaces up (`rnstatus`), identity files not world-readable; on an Analog-only node, STUN answering on UDP 3478; lxmd running with peers and store size (`lxmd --status`), recent `[Error]` lines; the notifier's user, its read-only ACL on the store (and that it *cannot* read rnsd's dir), each `[apns.<env>]` profile's completeness and key storage, the token DB, Python deps, and TLS reachability of both APNs hosts. Exit code is non-zero if anything `FAIL`ed, so it can be cron'd or used in monitoring.
 
 ### Repair / update an existing node
 
@@ -314,7 +327,7 @@ curl -fsSLO https://raw.githubusercontent.com/kishontivf/rnsd/master/install.sh
 sudo sh install.sh --fix        # or: menu option 4, or RNS_INSTALL=fix
 ```
 
-Non-interactive. Brings a node installed by an earlier version up to the current layout **without touching** the lxmd config, existing `notifier.conf` values or the APNs keys: strips world-read access from `/var/lib/reticulum`, adds `UMask=0027` to the rnsd/lxmd units, migrates a stale `messagestore` path, re-applies the notifier's read-only ACL, fixes ownership of keys/state, and refreshes the notifier code + service definition (the key drop-ins are preserved). The one thing it does add to the RNS config is the relay-wake wiring: `enable_remote_management = Yes` plus the notifier's identity in `remote_management_allowed` (rnsd and lxmd restart once when that changes), and `transport_identity` in `notifier.conf`. Run `checkHealth.sh` afterwards; if it reports something fixable, `--fix` is the intended remedy.
+Non-interactive. Brings a node installed by an earlier version up to the current layout **without touching** the lxmd config, existing `notifier.conf` values or the APNs keys: strips world-read access from `/var/lib/reticulum`, adds `UMask=0027` to the rnsd/lxmd units, migrates a stale `messagestore` path, re-applies the notifier's read-only ACL, fixes ownership of keys/state, and refreshes the notifier code + service definition (the key drop-ins are preserved). The one thing it does add to the RNS config is the relay-wake wiring: `enable_remote_management = Yes` plus the notifier's identity in `remote_management_allowed` (rnsd and lxmd restart once when that changes), and `transport_identity` in `notifier.conf`. On an Analog-only node it also installs or refreshes the STUN server (see [STUN](#stun-webrtc)). Run `checkHealth.sh` afterwards; if it reports something fixable, `--fix` is the intended remedy.
 
 ### Updating rns + lxmf
 
