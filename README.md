@@ -211,7 +211,7 @@ The `.p8` is a team-wide, non-expiring signing key — whoever holds it can push
 | Registration auth | A device's LXMF hash is derived from the identity proven on the Reticulum link, never taken from the request — nobody can bind a token to someone else's address. |
 | Own identity | The notifier has its own RNS identity (`/var/lib/analog-notifier/identity`, `0600`), separate from rnsd's and lxmd's; its registration address `analog.notifier.register` derives from it. |
 | Separate user | The notifier runs as `analog-notifier`. `rnsd` and `lxmd` — the internet-facing daemons, user `reticulum` — **cannot read the key**. |
-| No code inside lxmd | The notifier is not an `on_inbound` hook (that hook only fires for lxmd's own inbox anyway). It watches `~reticulum/.lxmd/storage/lxmf/messagestore` through a **read-only POSIX ACL** and reads only the 16-byte recipient-hash header lxmd itself writes at the front of each stored (ciphertext) message. It has no access to rnsd's or lxmd's identity files. |
+| No notifier code inside lxmd | The notifier is not an `on_inbound` hook (that hook only fires for lxmd's own inbox anyway). It watches `~reticulum/.lxmd/storage/lxmf/messagestore` through a **read-only POSIX ACL** and reads only the 16-byte recipient-hash header lxmd itself writes at the front of each stored (ciphertext) message. It has no access to rnsd's or lxmd's identity files. |
 | Key at rest | On systemd ≥ 250 (Debian 12+, Ubuntu 24.04) each key is stored as a **`systemd-creds` encrypted credential** (`/etc/analog/apns_p8_<env>.cred`, root-only) bound to the host (TPM2 when present) and decrypted only into the service's private credentials mount. Elsewhere (Alpine, older systemd) it is `/etc/analog/apns_<env>.p8`, mode `0400`, owned by `analog-notifier`. |
 | Sandbox | The notifier unit runs with `ProtectSystem=strict`, no capabilities, `NoNewPrivileges`, a `@system-service` syscall filter, and IP/unix sockets only. |
 | JWT reuse | The provider JWT is cached for 50 min (Apple rejects tokens refreshed more often than every 20 min). |
@@ -261,6 +261,18 @@ coturn with `stun-only`: it answers that question and refuses every TURN request
 **Open inbound UDP 3478** (`ufw allow 3478/udp`). The installer leaves alone a port another process already holds
 and a coturn config it didn't write; delete the marker line in `/etc/turnserver.conf` (Alpine:
 `/etc/coturn/turnserver.conf`) to manage the file by hand.
+
+### Unsend
+
+lxmd runs through `/opt/analog-notifier/analog_lxmd.py`: stock lxmd plus one request on its propagation
+destination, `/analog/unsend`. Data: the message's 32-byte `LXMessage.transient_id` (SHA-256 of recipient hash +
+ciphertext, without the propagation stamp); no identification needed — knowing the ID is the proof.
+Reply `True` = deleted from this node (a recipient mid-download may already have it); `False` = not deleted: not
+here (fetched, expired), malformed, delete failed, or refused. Refused while lxmd has peers other than static ones
+(autopeer on, or saved from when it was) — sync offers reveal every ID — so in practice Analog-only nodes only.
+To turn it off, set `analog_unsend = no` under `[propagation]` in lxmd's config (`editLxmdConfig.sh`); only the hook
+reads that key, and an unreadable value also turns it off. Nodes installed before the key existed default to on.
+If an LXMF upgrade changes the internals it uses, lxmd logs a warning and runs without unsend. Tests: `sh Tests/run.sh`.
 
 ## Operating a node
 
@@ -327,7 +339,7 @@ curl -fsSLO https://raw.githubusercontent.com/kishontivf/rnsd/master/install.sh
 sudo sh install.sh --fix        # or: menu option 4, or RNS_INSTALL=fix
 ```
 
-Non-interactive. Brings a node installed by an earlier version up to the current layout **without touching** the lxmd config, existing `notifier.conf` values or the APNs keys: strips world-read access from `/var/lib/reticulum`, adds `UMask=0027` to the rnsd/lxmd units, migrates a stale `messagestore` path, re-applies the notifier's read-only ACL, fixes ownership of keys/state, and refreshes the notifier code + service definition (the key drop-ins are preserved). The one thing it does add to the RNS config is the relay-wake wiring: `enable_remote_management = Yes` plus the notifier's identity in `remote_management_allowed` (rnsd and lxmd restart once when that changes), and `transport_identity` in `notifier.conf`. On an Analog-only node it also installs or refreshes the STUN server (see [STUN](#stun-webrtc)). Run `checkHealth.sh` afterwards; if it reports something fixable, `--fix` is the intended remedy.
+Non-interactive. Brings a node installed by an earlier version up to the current layout **without touching** the lxmd config, existing `notifier.conf` values or the APNs keys: strips world-read access from `/var/lib/reticulum`, adds `UMask=0027` to the rnsd/lxmd units, migrates a stale `messagestore` path, re-applies the notifier's read-only ACL, fixes ownership of keys/state, and refreshes the notifier code + service definition and lxmd's [unsend](#unsend) hook (the key drop-ins are preserved). The one thing it does add to the RNS config is the relay-wake wiring: `enable_remote_management = Yes` plus the notifier's identity in `remote_management_allowed` (rnsd and lxmd restart once when that changes), and `transport_identity` in `notifier.conf`. On an Analog-only node it also installs or refreshes the STUN server (see [STUN](#stun-webrtc)). Run `checkHealth.sh` afterwards; if it reports something fixable, `--fix` is the intended remedy.
 
 ### Updating rns + lxmf
 
@@ -373,7 +385,7 @@ journalctl -u analog-notifier -f
 
 ## Fallback: per-OS installers
 
-The original single-purpose scripts remain available if you prefer them or need to run only one piece. The unified installer above is otherwise preferred.
+The original rnsd-only scripts remain available if you prefer them. The unified installer above is otherwise preferred, and the only way to install the Analog notifier.
 
 They take `RNS_SCOPE=analog|public` like `install.sh` — and default to `analog`, so they no longer write a config that dials the public hubs. They have no prompt: an Analog node needs no argument, a public one is `RNS_SCOPE=public sudo -E bash installRnsd_apt.sh`.
 
@@ -403,49 +415,3 @@ cat installRnsd_apk.sh
 chmod +x installRnsd_apk.sh
 ./installRnsd_apk.sh
 ```
-
-### Analog notifier (companion installers — legacy layout)
-
-> These two scripts predate the hardened layout in `install.sh`: they run the notifier as the `reticulum` user with the key group-readable, and wire an `on_inbound` hook that does not fire for propagation traffic. Prefer `install.sh`; they are kept only for reference.
-
-Optional companion to the rnsd installers above. Adds the two server-side pieces
-the iOS background wake-up design needs alongside a running rnsd:
-
-- **`lxmd`** — the LXMF Propagation Node daemon (store-and-forward). Holds
-  offline messages until the recipient's app acks. This is the substrate; it
-  works on its own and does **not** depend on APNs.
-- **`analog-notifier`** — the distributed APNs wake-up service. Receives
-  `{lxmf_hash, apns_token}` bindings from apps at pairing (over RNS), and pings
-  APNs (`mutable-content: 1`) via lxmd's `--on-inbound` hook when mail is queued
-  for a recipient. Coalesced (one ping per recipient per window). The notifier
-  never sees message plaintext — only the recipient hash and, in the full
-  design, an E2E ciphertext envelope.
-
-> **Status: skeleton.** The ops scaffolding (service units, config, paths,
-> coalescing, APNs `.p8`/JWT send, `on_inbound` wiring) is real; the
-> `on_inbound` contract, encrypted-envelope/NSE payload, and registration-packet
-> authentication are TODO (marked in `analog_notifier.py`). `lxmd` starts for
-> real on install; the notifier installs dormant and activates only once you
-> drop the APNs `.p8` and fill `/etc/analog/notifier.conf`.
->
-> **Requires** rnsd to be installed first (shares its `reticulum` user and RNS
-> instance). Design memo: `Analog-swift/Documentation/Future/iOS-APNs-Wake-Up-Ping.html`.
-
-Install on Debian/Ubuntu (after `installRnsd_apt.sh`):
-```
-curl -fsSL https://raw.githubusercontent.com/kishontivf/rnsd/master/installAnalogNotifier_apt.sh | sudo bash
-```
-
-Install on Alpine (after `installRnsd_apk.sh`):
-```
-wget -qO- https://raw.githubusercontent.com/kishontivf/rnsd/master/installAnalogNotifier_apk.sh | sh
-```
-
-Activate the notifier after install:
-1. Apple Developer → Keys → APNs Auth Key: download the `.p8`, note Key ID + Team ID.
-2. Copy it to `/etc/analog/` (mode `640`, `root:reticulum`).
-3. Fill `team_id`, `key_id`, `bundle_id`, `key_path` in `/etc/analog/notifier.conf`.
-   `bundle_id` is `app.analog.app` (production) or `app.analog.dev` (dev); pair the
-   production bundle with `host = api.push.apple.com`, the dev bundle with
-   `host = api.development.push.apple.com`.
-4. Restart `analog-notifier` and `lxmd`.

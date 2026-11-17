@@ -9,9 +9,8 @@
 #   2. Install the Analog notifier?  (Yes / No)    — defaults to Yes
 #
 # Then installs rnsd, and (if Yes) the Analog notifier stack (lxmd +
-# analog-notifier) alongside it. The per-OS originals (installRnsd_apt.sh,
-# installRnsd_apk.sh, installAnalogNotifier_apt.sh, installAnalogNotifier_apk.sh)
-# are kept untouched as a safety net.
+# analog-notifier) alongside it. The rnsd-only originals (installRnsd_apt.sh,
+# installRnsd_apk.sh) are kept as a safety net; the notifier installs only from here.
 #
 # Non-interactive overrides (for `curl | sh` / CI):
 #   RNS_ENV=apt|apk               — skip the environment prompt
@@ -1275,6 +1274,126 @@ PYEOF
     chown root:root "${NOTIFIER_INSTALL_DIR}/analog_notifier.py"
 }
 
+# analog_lxmd.py — stock lxmd plus the /analog/unsend request; the lxmd service runs this
+# instead of the lxmd binary. Tests/run.sh extracts it by the LXMDEOF delimiter.
+# Caller sets: NOTIFIER_INSTALL_DIR.
+write_lxmd_hook() {
+    # The lxmd service runs this file with python3; pip may have installed lxmf for another one.
+    python3 -c 'import LXMF.Utilities.lxmd' 2>/dev/null \
+        || { err "python3 cannot import LXMF — lxmd would not start through analog_lxmd.py."; exit 1; }
+    log "Writing ${NOTIFIER_INSTALL_DIR}/analog_lxmd.py"
+    cat > "${NOTIFIER_INSTALL_DIR}/analog_lxmd.py" <<'LXMDEOF'
+#!/usr/bin/env python3
+"""
+analog_lxmd.py — stock lxmd plus one request on the propagation destination: /analog/unsend.
+
+A sender who kept a propagated message's transient ID can delete it from this node's store
+before the recipient fetches it. The ID is the proof: only the sender, the recipient, this node
+and its static peers know it, so the request needs no identification and the node learns nothing
+about the sender. Refused while the node has other peers, since sync offers reveal every ID.
+Reply: True = deleted; False = not deleted (not here, malformed, refused, or the delete failed).
+Off when lxmd's config says `analog_unsend = no` under [propagation].
+
+Runs lxmd's own main() — same flags, config and log — after patching LXMRouter. If an LXMF
+upgrade moves the internals used here, lxmd still starts, only without unsend.
+"""
+import os
+
+import RNS
+import LXMF
+from LXMF.Utilities import lxmd
+
+UNSEND_PATH = "/analog/unsend"
+ID_LENGTH = 32
+
+
+def has_foreign_peers(router):
+    # Peers are offered every stored ID during sync. Static peers are the operator's own nodes;
+    # any other peer (autopeer, or one saved while autopeer was on) could delete everyone's mail.
+    return router.autopeer or any(h not in router.static_peers for h in router.peers)
+
+
+def unsend(router, data):
+    if not isinstance(data, bytes) or len(data) != ID_LENGTH:
+        return False
+    try:
+        if has_foreign_peers(router):
+            RNS.log("unsend refused: this node has non-static peers, which learn message IDs", RNS.LOG_WARNING)
+            return False
+        entry = router.propagation_entries.pop(data, None)
+    except AttributeError:
+        RNS.log("unsend: LXMRouter lacks the internals unsend uses (LXMF changed?)", RNS.LOG_WARNING)
+        return False
+    if entry is None:
+        return False
+    try:
+        os.unlink(entry[1])
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        # Keep it indexed: lxmd re-indexes the store on restart, so dropping only the entry
+        # would bring the message back after the sender was told it was deleted.
+        router.propagation_entries[data] = entry
+        RNS.log(f"unsend {data.hex()[:8]}… failed: {e}", RNS.LOG_WARNING)
+        return False
+    RNS.log(f"unsent {data.hex()[:8]}…", RNS.LOG_NOTICE)
+    return True
+
+
+def enabled_in_config(config):
+    # `analog_unsend` under [propagation] in lxmd's config; default yes. Anything unreadable
+    # counts as no: deleting is the side to fail safe on.
+    try:
+        section = config["propagation"] if "propagation" in config else {}
+        if "analog_unsend" not in section or section.as_bool("analog_unsend"):
+            return True
+        RNS.log("unsend disabled: analog_unsend = no in lxmd config", RNS.LOG_NOTICE)
+    except Exception as e:
+        RNS.log(f"unsend disabled: cannot read analog_unsend from lxmd config ({e})", RNS.LOG_WARNING)
+    return False
+
+
+def install_hook(router_class):
+    original = getattr(router_class, "enable_propagation", None)
+    if original is None:
+        RNS.log("unsend disabled: LXMRouter has no enable_propagation (LXMF changed?)", RNS.LOG_WARNING)
+        return False
+
+    def enable_propagation(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        # lxmd.main() has parsed its config by the time it enables propagation.
+        if not enabled_in_config(getattr(lxmd, "lxmd_config", None)):
+            return result
+
+        # Six parameters: RNS picks the call form by arity.
+        def on_unsend(path, data, request_id, link_id, remote_identity, requested_at):
+            return unsend(self, data)
+
+        try:
+            self.propagation_destination.register_request_handler(UNSEND_PATH,
+                                                                  response_generator=on_unsend,
+                                                                  allow=RNS.Destination.ALLOW_ALL)
+            RNS.log(f"unsend enabled on {UNSEND_PATH}", RNS.LOG_NOTICE)
+        except Exception as e:
+            RNS.log(f"unsend disabled: {e}", RNS.LOG_WARNING)
+        return result
+
+    router_class.enable_propagation = enable_propagation
+    return True
+
+
+def main():
+    install_hook(LXMF.LXMRouter)
+    lxmd.main()
+
+
+if __name__ == "__main__":
+    main()
+LXMDEOF
+    chmod 755 "${NOTIFIER_INSTALL_DIR}/analog_lxmd.py"
+    chown root:root "${NOTIFIER_INSTALL_DIR}/analog_lxmd.py"
+}
+
 # Notifier config (placeholders). Caller sets: NOTIFIER_CONF_DIR, NOTIFIER_STATE_DIR,
 # NOTIFIER_USER, NOTIFIER_GROUP, LXMD_STORE_DIR.
 write_notifier_conf() {
@@ -1390,6 +1509,9 @@ write_lxmd_config() {
   autopeer_maxdepth = 4
   # Max accepted transfer size in KB.
   propagation_transfer_max_accepted_size = 256
+  # Analog (read by analog_lxmd.py, ignored by lxmd): senders may delete their not yet
+  # fetched messages via /analog/unsend. Refused anyway while lxmd has non-static peers.
+  analog_unsend = yes
 
 [lxmf]
   display_name = Analog Propagation Node
@@ -1480,7 +1602,7 @@ EOF
     fi
 }
 
-# lxmd + analog-notifier services. Caller sets: LXMD_BIN, RNS_*, NOTIFIER_*.
+# lxmd + analog-notifier services. Caller sets: RNS_*, NOTIFIER_*, LXMD_CONFIG_DIR.
 write_notifier_services() {
     if [ "$INIT" = systemd ]; then
         LXMD_UNIT="/etc/systemd/system/lxmd.service"
@@ -1499,7 +1621,7 @@ RestartSec=5
 User=${RNS_USER}
 Group=${RNS_GROUP}
 UMask=0027
-ExecStart=${LXMD_BIN} --service --config ${LXMD_CONFIG_DIR} --rnsconfig ${RNS_CONFIG_DIR} --propagation-node
+ExecStart=/usr/bin/env python3 ${NOTIFIER_INSTALL_DIR}/analog_lxmd.py --service --config ${LXMD_CONFIG_DIR} --rnsconfig ${RNS_CONFIG_DIR} --propagation-node
 
 StandardOutput=journal
 StandardError=journal
@@ -1578,8 +1700,8 @@ EOF
 name="LXMF Propagation Node (Analog)"
 description="lxmd store-and-forward propagation node"
 
-command="${LXMD_BIN}"
-command_args="--service --config ${LXMD_CONFIG_DIR} --rnsconfig ${RNS_CONFIG_DIR} --propagation-node"
+command="/usr/bin/env"
+command_args="python3 ${NOTIFIER_INSTALL_DIR}/analog_lxmd.py --service --config ${LXMD_CONFIG_DIR} --rnsconfig ${RNS_CONFIG_DIR} --propagation-node"
 command_user="${RNS_USER}:${RNS_GROUP}"
 umask=0027
 
@@ -2075,6 +2197,7 @@ install_notifier() {
     # ═══ PHASE 3 — Write notifier code + config ════════════════════════════
     phase "Write notifier code + config"
     write_notifier_python
+    write_lxmd_hook
     write_notifier_conf
     # Remove the legacy on_inbound shim if a previous version installed it.
     rm -f "${NOTIFIER_INSTALL_DIR}/on_inbound_trigger.sh"
@@ -2703,6 +2826,7 @@ install_fix() {
         LXMD_BIN="$(find_bin lxmd)"
         [ -n "${LXMD_BIN}" ] || { err "lxmd not found — run the notifier install (option 3) first."; exit 1; }
         write_notifier_python
+        write_lxmd_hook
         rm -f "${NOTIFIER_INSTALL_DIR}/on_inbound_trigger.sh"
         conf_ensure_key identity "${NOTIFIER_STATE_DIR}/identity"
         conf_ensure_key rns_config "${NOTIFIER_STATE_DIR}/rns"
@@ -2720,9 +2844,8 @@ install_fix() {
         write_notifier_services
         svc_reload
         svc_restart "${NOTIFIER_NAME}" || svc_start "${NOTIFIER_NAME}" || warn "${NOTIFIER_NAME} restart failed"
-        if [ "${restart_rnsd}" -eq 0 ]; then
-            svc_restart lxmd || warn "lxmd restart failed"      # picks up the rewritten unit
-        fi
+        # Even if PHASE 2 restarted it: that ran the unit from before this rewrite.
+        svc_restart lxmd || warn "lxmd restart failed"
         log "notifier code + units refreshed, ${NOTIFIER_NAME} restarted"
     else
         log "Notifier not installed here — skipping (install it with option 3)."
