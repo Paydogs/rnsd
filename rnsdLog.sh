@@ -12,10 +12,11 @@
 # Snapshot by default, continuous with -f. Both read the same stream; -f is the one to leave open
 # on a second terminal while testing from a phone.
 #
-# The default rnsd loglevel (4, Info) records interface events and problems only. Announces,
-# path decisions and link setup appear from loglevel 5 (Verbose); set `loglevel` under [logging]
-# in /var/lib/reticulum/.reticulum/config and restart rnsd. `--only announces` on a level-4 node
-# is therefore empty by design, not broken.
+# install.sh runs rnsd at loglevel 0 (Critical), because every higher level logs a phone's IP:port
+# when a connection to it fails. So this log is near empty by design. To troubleshoot, set
+# `loglevel` under [logging] in /var/lib/reticulum/.reticulum/config (4 = interface events and
+# problems, 5 = also announces, paths and links), restart rnsd, and run install.sh --fix when done
+# to set it back to 0. That also deletes rnsd's log files, so copy out what you need first.
 #
 # Reads only. Needs root for the journal. No jq.
 #

@@ -105,6 +105,10 @@ set -eu
 #   sudo RNS_VERSION=1.5.4 sh install.sh --update
 RNS_VERSION="${RNS_VERSION-1.5.7}"
 LXMF_VERSION="${LXMF_VERSION-}"
+# rnsd's loglevel, written by a fresh install and by --fix. 0 (critical only) keeps phones'
+# IP addresses out of the log: from level 1 up, RNS writes a client's IP:port whenever a
+# connection to it fails. Raise it only while troubleshooting.
+RNS_LOGLEVEL="${RNS_LOGLEVEL-0}"
 # Who this node serves. `analog` (the default) keeps it off the public Reticulum mesh: every
 # outbound hub interface and the LAN AutoInterface are written disabled, and lxmd does not adopt
 # propagation peers it hears announced. `public` is an ordinary Reticulum node that joins the
@@ -333,8 +337,9 @@ write_rns_config() {
 
 
 [logging]
-  # 0=critical .. 4=info (default) .. 6=debug .. 7=extreme
-  loglevel = 4
+  # 0=critical .. 4=info .. 6=debug .. 7=extreme. Above 0 rnsd logs a phone's IP:port
+  # whenever a connection to it fails; install.sh --fix sets it back to 0.
+  loglevel = ${RNS_LOGLEVEL}
 
 
 [interfaces]
@@ -2403,6 +2408,43 @@ ensure_rpc_key() {
     restart_rns_stack
 }
 
+# rnsd's loglevel as it stands in the [logging] section of its config; empty when unset.
+rnsd_loglevel() {
+    sed -n '/^\[logging\]/,/^\[[^[]/ s/^[[:space:]]*loglevel[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' \
+        "${RNS_CONFIG_DIR}/config" | head -1
+}
+
+# Bring an existing rnsd config to RNS_LOGLEVEL, leaving the rest of it alone, and restart the
+# stack if it changed. Unset means RNS's default of 4, which logs client IP addresses. On a
+# change to 0 it also deletes rnsd's log files, as lines from the old level may hold them.
+ensure_rnsd_loglevel() {
+    cfg="${RNS_CONFIG_DIR}/config"
+    current="$(rnsd_loglevel)"
+    if [ "${current}" = "${RNS_LOGLEVEL}" ]; then
+        log "rnsd loglevel already ${RNS_LOGLEVEL}"
+        return 0
+    fi
+    BACKUP="${cfg}.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -a "${cfg}" "${BACKUP}"
+    if [ -n "${current}" ]; then
+        sed -i "/^\[logging\]/,/^\[[^[]/ s/^\([[:space:]]*loglevel[[:space:]]*=[[:space:]]*\)[0-9][0-9]*/\1${RNS_LOGLEVEL}/" "${cfg}"
+    elif grep -q '^\[logging\][[:space:]]*$' "${cfg}"; then
+        sed -i "s|^\[logging\][[:space:]]*$|[logging]\n  loglevel = ${RNS_LOGLEVEL}|" "${cfg}"
+    else
+        printf '\n[logging]\n  loglevel = %s\n' "${RNS_LOGLEVEL}" >> "${cfg}"
+    fi
+    [ "$(rnsd_loglevel)" = "${RNS_LOGLEVEL}" ] || {
+        err "could not set loglevel in ${cfg} (backup: ${BACKUP})"; exit 1; }
+    log "rnsd loglevel ${current:-unset} -> ${RNS_LOGLEVEL} (backup: ${BACKUP})"
+    restart_rns_stack
+    # After the restart: the old process can still log a client's address while shutting down.
+    # RNS opens the file per write, so the new one just starts a fresh file.
+    if [ "${RNS_LOGLEVEL}" = 0 ]; then
+        rm -f "${RNS_CONFIG_DIR}/logfile" "${RNS_CONFIG_DIR}/logfile.1"
+        log "deleted rnsd's old log files (they could hold phones' IP addresses)"
+    fi
+}
+
 # Minimal RNS config so the notifier can join rnsd's shared instance as a
 # client. instance_name must match rnsd's; read it from the rnsd config.
 write_notifier_rns_config() {
@@ -2753,7 +2795,7 @@ EOF
 install_fix() {
     log "==> Repair / update (${PM} / ${INIT})"
     PHASE_NUM=0
-    PHASE_TOTAL=6
+    PHASE_TOTAL=7
     check_rnsd_present
 
     # ═══ PHASE 1 — Permissions ═════════════════════════════════════════════
@@ -2798,7 +2840,11 @@ install_fix() {
         done
     fi
 
-    # ═══ PHASE 3 — Notifier: config migration, store ACL, code refresh ═════
+    # ═══ PHASE 3 — rnsd loglevel: no phone IP addresses in the log ═════════
+    phase "rnsd loglevel"
+    ensure_rnsd_loglevel
+
+    # ═══ PHASE 4 — Notifier: config migration, store ACL, code refresh ═════
     phase "Notifier repair"
     if [ -f "${NOTIFIER_CONF_DIR}/notifier.conf" ] && id -u "${NOTIFIER_USER}" >/dev/null 2>&1; then
         # store path migration (older versions watched the wrong directory)
@@ -2851,16 +2897,16 @@ install_fix() {
         log "Notifier not installed here — skipping (install it with option 3)."
     fi
 
-    # ═══ PHASE 4 — STUN server (Analog-only nodes) ═════════════════════════
+    # ═══ PHASE 5 — STUN server (Analog-only nodes) ═════════════════════════
     phase "STUN server (Analog only)"
     if node_is_analog; then install_stun
     else log "Public node — no STUN server (only the apps use it, and they use Analog-only nodes)"; fi
 
-    # ═══ PHASE 5 — Helper scripts ══════════════════════════════════════════
+    # ═══ PHASE 6 — Helper scripts ══════════════════════════════════════════
     phase "Helper scripts"
     install_tools
 
-    # ═══ PHASE 6 — Verify ══════════════════════════════════════════════════
+    # ═══ PHASE 7 — Verify ══════════════════════════════════════════════════
     phase "Verify"
     sleep 2
     for svc in rnsd lxmd "${NOTIFIER_NAME}"; do
@@ -2878,7 +2924,8 @@ install_fix() {
 ------------------------------------------------------------
  Repair complete. Your keys and lxmd config were not touched. In the RNS
  config only the relay-wake wiring may have been added (remote management
- for the notifier identity); in notifier.conf only missing keys were added.
+ for the notifier identity) and loglevel set to ${RNS_LOGLEVEL}; in
+ notifier.conf only missing keys were added.
  An Analog-only node also gets its STUN server (coturn) installed or refreshed.
  Helper scripts are in ${TOOLS_DIR} and on the PATH.
  Run the health check:  checkHealth.sh
