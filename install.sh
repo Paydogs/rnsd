@@ -2027,7 +2027,7 @@ install_rnsd() {
 
  Helper scripts (installed to ${TOOLS_DIR}, on the PATH):
    checkHealth.sh          every link in the chain, with fixes named
-   reticulumStatus.sh      rnstatus as the service user (--paths, --lxmd)
+   reticulumStatus.sh      rnstatus as the service user (--paths, --lxmf)
    rnsdLog.sh -f           tagged rnsd log; readLogs.sh -f merges it with the notifier's
    restartRnsd.sh          restart the chain (rnsd, lxmd, notifier); editRnsConfig.sh edits, then restarts
 
@@ -2605,7 +2605,8 @@ Helper commands (installed to ${TOOLS_DIR}, on the PATH via ${TOOLS_BIN_DIR}; ea
   rnsdLog.sh [-f]         rnsd log tagged by level and topic (--only problems|interfaces|announces|paths|links)
   notifierLog.sh [-f]     notifier log tagged: registrations, pushes, relay wakes, refusals
   listTokens.sh           APNs registrations the notifier holds (who can be woken)
-  reticulumStatus.sh      rnstatus + lxmd --status as the service user (--paths for the path table)
+  reticulumStatus.sh      rnstatus + lxmd --status as the service user (--paths for the path table,
+                          --lxmf for only its LXMF addresses)
   restartRnsd.sh          restart the chain in order: notifier and lxmd down, rnsd, then up again
   restartLxmd.sh          restart lxmd and the notifier, then print lxmd's status
   clearLxmd.sh            forget the learned network (path table, tunnels, lxmd peers) and restart;
